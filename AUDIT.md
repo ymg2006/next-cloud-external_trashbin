@@ -1,6 +1,6 @@
 # Final hardcoding and portability audit
 
-Release: **2.5.0**  
+Release: **2.6.0**  
 Target: **Nextcloud 34-35**
 
 ## Runtime values not hardcoded

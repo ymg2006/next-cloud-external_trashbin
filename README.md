@@ -1,4 +1,4 @@
-# External Trashbin 2.5.0 for Nextcloud 34-35
+# External Trashbin 2.6.0 for Nextcloud 34-35
 
 External Trashbin keeps deleted external-storage payloads on the same external
 resource while integrating them with Nextcloud's normal **Deleted files** view.
@@ -58,7 +58,7 @@ longer changes file operations on primary/internal storage.
 ## Upgrade from 2.3.x
 
 No database migration is required. Existing rows and physical recycle paths are
-compatible with 2.5.0.
+compatible with 2.6.0.
 
 Back up the Nextcloud database and the external storage before upgrading.
 
@@ -69,10 +69,10 @@ The LinuxServer.io image normally provides an `occ` wrapper that executes as
 
 ```bash
 docker exec nextcloud occ app:disable external_trashbin || true
-docker cp external_trashbin-2.5.0-nc34-35.zip nextcloud:/tmp/
+docker cp external_trashbin-2.6.0-nc34-35.zip nextcloud:/tmp/
 docker exec nextcloud sh -c '
 rm -rf /config/www/nextcloud/apps/external_trashbin &&
-unzip -q /tmp/external_trashbin-2.5.0-nc34-35.zip -d /config/www/nextcloud/apps &&
+unzip -q /tmp/external_trashbin-2.6.0-nc34-35.zip -d /config/www/nextcloud/apps &&
 chown -R abc:abc /config/www/nextcloud/apps/external_trashbin
 '
 docker exec nextcloud occ app:enable external_trashbin
@@ -90,10 +90,10 @@ docker exec -u abc nextcloud php /app/www/public/occ app:enable external_trashbi
 
 ```bash
 docker exec -u www-data NEXTCLOUD_CONTAINER php /var/www/html/occ app:disable external_trashbin || true
-docker cp external_trashbin-2.5.0-nc34-35.zip NEXTCLOUD_CONTAINER:/tmp/
+docker cp external_trashbin-2.6.0-nc34-35.zip NEXTCLOUD_CONTAINER:/tmp/
 docker exec NEXTCLOUD_CONTAINER sh -c '
 rm -rf /var/www/html/custom_apps/external_trashbin &&
-unzip -q /tmp/external_trashbin-2.5.0-nc34-35.zip -d /var/www/html/custom_apps &&
+unzip -q /tmp/external_trashbin-2.6.0-nc34-35.zip -d /var/www/html/custom_apps &&
 chown -R www-data:www-data /var/www/html/custom_apps/external_trashbin
 '
 docker exec -u www-data NEXTCLOUD_CONTAINER php /var/www/html/occ app:enable external_trashbin
@@ -113,7 +113,7 @@ docker exec nextcloud occ app:getpath external_trashbin
 Expected version:
 
 ```text
-external_trashbin: 2.5.0
+external_trashbin: 2.6.0
 ```
 
 ## Production acceptance test

@@ -115,16 +115,24 @@ final class EventListener implements IEventListener {
             return;
         }
 
-        $user = $this->userSession->getUser();
-        if ($user === null) {
-            // Without a trash owner we cannot create a safe Nextcloud trash record.
+        // Public-link deletes (even by a logged-in browser) run without a session
+        // user; the item then belongs to the share owner whose files are mounted.
+        $deleter = $this->userSession->getUser()?->getUID();
+        $owner = $deleter ?? self::getPathOwner($node->getPath());
+        if ($owner === null) {
+            $this->logger->error('Blocking delete: no trash owner for external item', [
+                'app' => 'external_trashbin',
+                'path' => $node->getPath(),
+            ]);
+            DeleteBypassRegistry::markFailed($storage, $internalPath);
+            $event->disableTrashBin();
             return;
         }
 
         $deletedAt = $this->timeFactory->getTime();
         $baseName = basename($internalPath);
         while ($this->mapper->trashNameExistsForUser(
-            $user->getUID(),
+            $owner,
             $baseName . '.d' . $deletedAt,
         )) {
             $deletedAt++;
@@ -160,14 +168,14 @@ final class EventListener implements IEventListener {
             $deletedAt = $moveResult['deletedAt'];
 
             $record = new TrashRecord();
-            $record->setUserId($user->getUID());
-            $record->setDeletedBy($user->getUID());
+            $record->setUserId($owner);
+            $record->setDeletedBy($deleter);
             $record->setMountPoint($mount->getMountPoint());
             $record->setStorageId($this->getStorageIdentity($storage));
             $record->setOriginalPath($internalPath);
             $record->setOriginalLocation($this->getUserRelativePath(
                 $node->getPath(),
-                $user->getUID(),
+                $owner,
                 $internalPath,
             ));
             $record->setRecyclePath($recyclePath);
@@ -215,6 +223,12 @@ final class EventListener implements IEventListener {
             $this->trashManager->resumeTrash();
             self::$handlingMove = false;
         }
+    }
+
+    /** Owner from an absolute node path `/<uid>/files/...`, or null for anything else. */
+    public static function getPathOwner(string $nodePath): ?string {
+        $parts = explode('/', ltrim($nodePath, '/'), 3);
+        return count($parts) === 3 && $parts[0] !== '' && $parts[1] === 'files' ? $parts[0] : null;
     }
 
     private function getUserRelativePath(string $nodePath, string $userId, string $fallback): string {

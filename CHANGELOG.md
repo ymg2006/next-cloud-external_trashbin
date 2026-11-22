@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.6.0
+
+- **Fixed: public-link deletes bypassed the external trash.** `public.php`
+  requests have no session user, even when the browser is logged in, so the
+  listener stepped aside and Nextcloud's own trash bin copied the payload into
+  the share owner's home storage and quota. The share owner (taken from the
+  `/<uid>/files/...` node path) now owns the item in `.recycle`, with
+  `deleted_by` left empty. If no owner can be found, the delete is refused.
+
 ## 2.5.0
 
 - **Deleted folders can be browsed again.** `listTrashFolder()` returned an
