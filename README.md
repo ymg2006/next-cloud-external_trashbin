@@ -1,4 +1,4 @@
-# External Trashbin 2.4.0 for Nextcloud 34
+# External Trashbin 2.4.0
 
 External Trashbin keeps deleted external-storage payloads on the same external
 resource while integrating them with Nextcloud's normal **Deleted files** view.
@@ -33,14 +33,15 @@ validated on staging because their rename and directory semantics can differ.
 
 ## Compatibility
 
-- Nextcloud: **34 only**
+- Nextcloud: **34 or later** (no maximum version is declared)
 - PHP: **8.2 or later**
 - Database: uses Nextcloud's database abstraction and does not hardcode a table
   prefix or database engine
 
 The custom trash contracts are currently under the app-private
 `OCA\\Files_Trashbin\\Trash` namespace. Every Nextcloud major upgrade therefore
-requires a compatibility review before the app is enabled.
+requires a compatibility review before the app is enabled. Removing the
+installation upper bound does not guarantee compatibility with newer majors.
 
 ## Hardcoding audit
 
