@@ -9,6 +9,7 @@ declare(strict_types=1);
 
 namespace OCA\External_Trashbin\Trash;
 
+use OC\Files\FileInfo as CachedFileInfo;
 use OCA\External_Trashbin\Db\TrashRecord;
 use OCA\External_Trashbin\Db\TrashRecordMapper;
 use OCA\External_Trashbin\RecycleManager;
@@ -17,6 +18,7 @@ use OCA\External_Trashbin\Storage\RecycleLocks;
 use OCA\Files_Trashbin\Trash\ITrashBackend;
 use OCA\Files_Trashbin\Trash\ITrashItem;
 use OCP\AppFramework\Db\DoesNotExistException;
+use OCP\Files\Cache\ICacheEntry;
 use OCP\Files\GenericFileException;
 use OCP\Files\IRootFolder;
 use OCP\Files\Mount\IMountManager;
@@ -24,6 +26,7 @@ use OCP\Files\Node;
 use OCP\Files\NotPermittedException;
 use OCP\Files\Storage\ILockingStorage;
 use OCP\Files\Storage\IStorage;
+use OCP\IRequest;
 use OCP\IUser;
 use OCP\IUserManager;
 use OCP\IUserSession;
@@ -40,6 +43,7 @@ final class ExternalTrashBackend implements ITrashBackend {
         private IMountManager $mountManager,
         private ILockingProvider $lockingProvider,
         private IUserSession $userSession,
+        private IRequest $request,
     ) {
     }
 
@@ -66,7 +70,8 @@ final class ExternalTrashBackend implements ITrashBackend {
     public function getTrashRootItem(IUser $user, string $name): ?ITrashItem {
         try {
             $record = $this->findRecordForDavName($user->getUID(), $name);
-            return $this->makeTrashItem($record, $user);
+            $info = $this->request->getMethod() === 'DELETE' ? $this->cachedDeleteInfo($record) : null;
+            return $this->makeTrashItem($record, $user, $info);
         } catch (DoesNotExistException) {
             return null;
         } catch (\Throwable $e) {
@@ -98,13 +103,14 @@ final class ExternalTrashBackend implements ITrashBackend {
     }
 
     private function mutate(TrashRecord $record, bool $restore): void {
+        $locks = new RecycleLocks($this->lockingProvider);
         $retries = 0;
         $stage = 'mount';
         try {
             $storage = $this->resolveStorage($record);
             $path = $record->getRecyclePath();
             $stage = 'lock';
-            (new RecycleLocks($this->lockingProvider))->run($storage, $path, function () use (
+            $locks->run($storage, $path, function () use (
                 $storage, $path, $record, $restore, &$stage
             ): void {
                 $stage = 'metadata';
@@ -155,15 +161,26 @@ final class ExternalTrashBackend implements ITrashBackend {
                 $e instanceof \InvalidArgumentException => 'invalid_path',
                 default => $stage,
             };
-            $this->logger->warning('External trash operation failed', [
+            $existing = $e instanceof LockedException ? $e->getExistingLock() : null;
+            // A provider can supply arbitrary text. Only log known lock states.
+            $context = [
                 'app' => 'external_trashbin',
                 'operation' => $restore ? 'restore' : 'purge',
                 'recordId' => $record->getId(),
                 'mountId' => hash('sha256', $record->getMountPoint()),
                 'category' => $category,
+                'stage' => $stage,
+                'lockScope' => $locks->blockedOn(),
+                'existingLock' => preg_match('/^(exclusive|none|[0-9]+ shared locks?)\z/', $existing ?? '') ? $existing : null,
+                'lockProvider' => $this->lockingProvider::class,
                 'retryCount' => $retries,
                 'exceptionClass' => $e::class,
-            ]);
+            ];
+            if ($e instanceof LockedException) {
+                $this->logger->error('External trash operation failed', $context);
+            } else {
+                $this->logger->warning('External trash operation failed', $context);
+            }
             throw new GenericFileException(match ($category) {
                 'locked' => 'External trash item is locked. Retry after the other operation finishes.',
                 'permission' => 'Access to this external trash item was denied.',
@@ -192,8 +209,30 @@ final class ExternalTrashBackend implements ITrashBackend {
         return null;
     }
 
-    private function makeTrashItem(TrashRecord $record, IUser $user): ExternalTrashItem {
-        $node = $this->getSourceNode($record);
+    /**
+     * Sabre needs file information to route a single DELETE. Reuse an existing
+     * cache entry without running View watchers or scanning the hidden tree.
+     * mutate() independently revalidates the mount, row and physical permissions.
+     */
+    private function cachedDeleteInfo(TrashRecord $record): ?CachedFileInfo {
+        $storage = $this->resolveStorage($record);
+        $path = $record->getRecyclePath();
+        $entry = $storage->getCache()->get($path);
+        if (!$entry instanceof ICacheEntry || $entry->getPath() !== $path) {
+            return null;
+        }
+        $fullPath = rtrim($record->getMountPoint(), '/') . '/' . $path;
+        $mount = $this->mountManager->find($fullPath);
+        if (!$mount || $mount->getStorage() !== $storage) {
+            throw new NotPermittedException();
+        }
+        $owner = $storage->getOwner($path);
+        return new CachedFileInfo($fullPath, $storage, $path, $entry, $mount,
+            is_string($owner) ? $this->userManager->get($owner) : null);
+    }
+
+    private function makeTrashItem(TrashRecord $record, IUser $user, ?CachedFileInfo $info = null): ExternalTrashItem {
+        $info ??= $this->getSourceNode($record);
         $deletedBy = $record->getDeletedBy() !== null
             ? $this->userManager->get($record->getDeletedBy())
             : null;
@@ -204,7 +243,7 @@ final class ExternalTrashBackend implements ITrashBackend {
             $record->getOriginalLocation(),
             $record->getDeletedAt(),
             '/' . $record->getTrashName(),
-            $node,
+            $info,
             $user,
             $deletedBy,
         );

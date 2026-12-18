@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.4.2
+
+- Route individual DAV deletions using existing cache metadata when possible. Keep physical checks, authorization and locking in the shared purge implementation.
+- Allow short-lived readers up to 1.55 seconds of backoff. Retry only lock acquisition.
+- Log persistent lock conflicts at error level with the operation stage, scope, provider, known lock state and retry count. Do not include raw exception text or paths in the diagnostic context.
+
 ## 2.4.1
 
 - Purge external files and non-empty directories through validated storage operations. Keep core trash handling for internal storage.

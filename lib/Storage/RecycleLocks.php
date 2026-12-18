@@ -13,6 +13,15 @@ use OCP\Lock\ILockingProvider;
 use OCP\Lock\LockedException;
 
 final class RecycleLocks {
+    // Allow time for short-lived readers without replaying the operation.
+    private const RETRY_DELAYS_US = [50000, 100000, 200000, 400000, 800000];
+
+    private ?string $blockedOn = null;
+
+    public function blockedOn(): ?string {
+        return $this->blockedOn;
+    }
+
     public function __construct(private ILockingProvider $provider) {
     }
 
@@ -33,11 +42,13 @@ final class RecycleLocks {
             try {
                 try {
                     foreach ($locks as $key => $type) {
+                        $this->blockedOn = $key === $path ? 'payload' : ($key === '' ? 'mount_root' : 'ancestor');
                         $storage->acquireLock($key, $type, $this->provider);
+                        $this->blockedOn = null;
                         $held[$key] = $type;
                     }
                 } catch (LockedException $e) {
-                    if ($retries >= 2) {
+                    if (!isset(self::RETRY_DELAYS_US[$retries])) {
                         throw $e;
                     }
                 }
@@ -55,10 +66,11 @@ final class RecycleLocks {
                     }
                 }
                 if ($failure !== null) {
+                    $this->blockedOn = 'release';
                     throw $failure;
                 }
             }
-            usleep(50000 << $retries);
+            usleep(self::RETRY_DELAYS_US[$retries]);
         }
     }
 }

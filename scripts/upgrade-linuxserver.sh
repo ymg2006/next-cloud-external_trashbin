@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 APP_ID='external_trashbin'
-RELEASE_VERSION='2.4.1'
+RELEASE_VERSION='2.4.2'
 
 usage() {
     printf 'Usage: %s <running-linuxserver-nextcloud-container>\n' "$0" >&2

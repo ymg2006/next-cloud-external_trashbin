@@ -53,7 +53,8 @@ function harness($storage = null) {
     $logger = new FakeLogger();
     $userManager = new class implements \OCP\IUserManager {};
     $userSession = new FakeUserSession();
-    $backend = new ExternalTrashBackend($mapper, $root, $userManager, $logger, $mountManager, $locks, $userSession);
+    $request = new class implements \OCP\IRequest { public function getMethod(): string { return 'DELETE'; } };
+    $backend = new ExternalTrashBackend($mapper, $root, $userManager, $logger, $mountManager, $locks, $userSession, $request);
     return array($backend, $mapper, $storage, $mountManager, $locks, $logger, $root, $userSession);
 }
 
@@ -122,13 +123,22 @@ $tests = [
         check(array_slice($storage->lockCalls, 3, 2) === [['unlock', '.recycle', 1], ['unlock', '', 1]], 'Partial lock unwind failed');
         check($mapper->deleted === [17] && !$storage->held, 'Retry failed');
     },
-    'other reader retained after three failed attempts' => function () {
+    'reader outlives the original retry window' => function () {
+        [$backend, $mapper, $storage] = harness();
+        $storage->busyAttempts = 4;
+        removeRecord($backend, $mapper, recordFor());
+        check($mapper->deleted === [17] && !$storage->held, 'Transient reader blocked purge');
+        check(count($storage->removedUpdaterPaths) === 1, 'Mutation repeated');
+    },
+    'other reader retained after six failed attempts' => function () {
         $fixture = harness();
         $fixture[2]->blockExclusive = true;
         expectFailure($fixture, recordFor(), 'locked');
         $target = array_filter($fixture[2]->lockCalls, fn($event) => $event[2] === 2);
-        check(count($target) === 3 && array_unique(array_column($target, 0)) === ['lock'], 'Unexpected retries or foreign unlock');
-        check(end($fixture[5]->entries)[2]['retryCount'] === 2, 'Incorrect retry count');
+        check(count($target) === 6 && array_unique(array_column($target, 0)) === ['lock'], 'Unexpected retries or foreign unlock');
+        [$level, , $context] = end($fixture[5]->entries);
+        check($level === 'error' && $context['retryCount'] === 5, 'Missing level 3 lock diagnostic');
+        check($context['lockScope'] === 'payload' && $context['existingLock'] === '1 shared locks', 'Missing conflict details');
     },
     'invalid roots, traversal and mismatched paths' => function () {
         foreach (['', '..', '../secret', 'a//b', 'a/./b', '/absolute', 'x\\..\\secret', '.recycle/a', "a\0b"] as $original) {

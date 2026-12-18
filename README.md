@@ -1,4 +1,4 @@
-# External Trashbin 2.4.1
+# External Trashbin 2.4.2
 
 External Trashbin keeps deleted external-storage payloads on the same external
 resource while integrating them with Nextcloud's normal **Deleted files** view.
@@ -52,13 +52,13 @@ name, Unix user, or installation path.
 
 Intentional protocol/application constants are documented in [AUDIT.md](AUDIT.md).
 
-## Permanent deletion in 2.4.1
+## Permanent deletion in 2.4.2
 
 Manual deletion, **Empty deleted files** and maximum-age expiry use the same
 backend operation. The app resolves the exact external mount for the record
 owner, checks the storage ID and the complete recycle path, and verifies delete
 permission. It acquires shared ancestor locks and takes the payload lock
-exclusively from the start. Only acquisition is retried, after 50 and 100 ms.
+exclusively from the start. Only acquisition is retried, after 50, 100, 200, 400 and 800 ms.
 Each attempt releases its own successful acquisitions in reverse order.
 
 The app calls `unlink` for files or recursive `rmdir` for directories, bypassing
@@ -73,10 +73,16 @@ If absence cannot be verified, the record stays available for recovery.
 A record may disappear from the listing while its mount or node cannot be resolved.
 The retention job retries eligible records. See [the investigation](AUDIT.md).
 
+For an individual DAV DELETE, the backend reuses the exact cached file
+information when available. It still checks the external resource under
+lock. A persistent conflict logs `External trash operation failed` at error
+level. Check `stage`, `lockScope`, `existingLock` and `retryCount` before
+retrying. Never clear another request's lock.
+
 ## Upgrade and verification
 
 Follow the [LinuxServer.io and 1Panel upgrade instructions](UPGRADE.md).
-Version 2.4.1 requires no schema migration or relocation of existing payloads.
+Version 2.4.2 requires no schema migration or relocation of existing payloads.
 
 Run the standalone suite with PHP. The integration scripts require PowerShell 7
 and Podman with Docker Compose. Each run provisions a fresh loopback-only project

@@ -41,7 +41,9 @@ namespace OCP\Files\Mount {
 }
 
 namespace OCP\Lock {
-    class LockedException extends \RuntimeException {}
+    class LockedException extends \RuntimeException {
+        public function getExistingLock(): ?string { return '1 shared locks'; }
+    }
     interface ILockingProvider {
         const LOCK_SHARED = 1;
         const LOCK_EXCLUSIVE = 2;
@@ -51,6 +53,7 @@ namespace OCP\Lock {
 namespace OCP {
     interface IUser { public function getUID(); }
     interface IUserManager {}
+    interface IRequest { public function getMethod(): string; }
     interface IUserSession {}
 }
 
@@ -174,6 +177,7 @@ namespace ExternalTrashbinTest {
         public $refuse = false;
         public $noOp = false;
         public $blockExclusive = false;
+        public $busyAttempts = 0;
         public $failCache = false;
         public $held = [];
         public $unavailable = false;
@@ -249,7 +253,13 @@ namespace ExternalTrashbinTest {
         public function acquireLock($path, $type, $provider) {
             $this->lockAttempts++;
             $this->lockCalls[] = array('lock', $path, $type);
-            if (($this->blockExclusive && $type === ILockingProvider::LOCK_EXCLUSIVE) || $this->failOnLockCall === $this->lockAttempts) { throw new \OCP\Lock\LockedException('temporary contention'); }
+            if ($type === ILockingProvider::LOCK_EXCLUSIVE && ($this->blockExclusive || $this->busyAttempts > 0)) {
+                $this->busyAttempts--;
+                throw new \OCP\Lock\LockedException('reader active');
+            }
+            if ($this->failOnLockCall === $this->lockAttempts) {
+                throw new \OCP\Lock\LockedException('temporary contention');
+            }
             $this->held[$path] = $type;
         }
         public function releaseLock($path, $type, $provider) {

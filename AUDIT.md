@@ -1,6 +1,6 @@
 # Final hardcoding and portability audit
 
-Release **2.4.1**
+Release **2.4.2**
 
 Reviewed on **Nextcloud 34 and 35**
 
@@ -74,6 +74,18 @@ The trash backend and wrapper classes are private Nextcloud APIs. Review
 their contracts on upgrade. The app trusts the backend's storage identity
 and delete result. A server-side replacement at the same path with an
 unchanged storage ID cannot always be distinguished from the original file.
+
+## 2.4.2 investigation
+
+A production request reached the 2.4.1 lock handler. Its log level excluded
+the app warning, so the trace alone did not identify the lock holder.
+In a disposable Nextcloud 35.0.4.3 Redis environment, an independent reader
+held a nested file for 480 ms. Version 2.4.1 stopped after about 187 ms.
+Version 2.4.2 succeeded after about 840 ms on the same fixture. A reader
+lasting nine seconds still prevented deletion. The file and row remained,
+and the reader retained its locks. After release the individual DAV DELETE
+returned 204. This demonstrates a timing failure without identifying the
+production reader.
 
 ## 2.4.1 validation
 
