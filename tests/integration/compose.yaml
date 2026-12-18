@@ -1,0 +1,43 @@
+services:
+  db:
+    image: docker.io/library/mariadb:11.4
+    environment:
+      MARIADB_ROOT_PASSWORD: disposable-root-password
+      MARIADB_DATABASE: nextcloud
+      MARIADB_USER: nextcloud
+      MARIADB_PASSWORD: disposable-db-password
+    volumes:
+      - db-data:/var/lib/mysql
+
+  redis:
+    image: docker.io/library/redis:7-alpine
+
+  nextcloud:
+    image: docker.io/library/nextcloud:${NC_TAG:-35.0.4-apache}
+    depends_on:
+      - db
+      - redis
+    ports:
+      - "127.0.0.1:${NC_PORT}:80"
+    environment:
+      MYSQL_HOST: db
+      MYSQL_DATABASE: nextcloud
+      MYSQL_USER: nextcloud
+      MYSQL_PASSWORD: disposable-db-password
+      REDIS_HOST: redis
+      NEXTCLOUD_ADMIN_USER: admin
+      NEXTCLOUD_ADMIN_PASSWORD: disposable-admin-password
+      NEXTCLOUD_TRUSTED_DOMAINS: 127.0.0.1 localhost
+      OVERWRITEHOST: 127.0.0.1:${NC_PORT}
+      OVERWRITEPROTOCOL: http
+      PHP_MEMORY_LIMIT: 512M
+    volumes:
+      - nextcloud-data:/var/www/html
+      - ${APP_SOURCE_PATH}/appinfo:/var/www/html/custom_apps/external_trashbin/appinfo:ro
+      - ${APP_SOURCE_PATH}/lib:/var/www/html/custom_apps/external_trashbin/lib:ro
+      - external-data:/external
+
+volumes:
+  db-data:
+  nextcloud-data:
+  external-data:

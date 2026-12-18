@@ -64,7 +64,8 @@ final class EventListener implements IEventListener {
                     'mountPoint' => $mountPoint,
                 ]);
             },
-            0,
+            // Higher priorities wrap first. Consume the bypass inside core trash (priority 1).
+            2,
         );
     }
 
@@ -141,7 +142,7 @@ final class EventListener implements IEventListener {
                     'source' => $internalPath,
                     'recyclePath' => $recyclePath,
                     'rolledBack' => $rolledBack,
-                    'exception' => $e,
+                    'exceptionClass' => $e::class,
                 ]);
 
                 // If rollback failed, suppress the original delete so the orphaned recycle copy is preserved.
@@ -158,7 +159,7 @@ final class EventListener implements IEventListener {
             $this->logger->error('External trash move failed; default trash handling will be used', [
                 'app' => 'external_trashbin',
                 'path' => $internalPath,
-                'exception' => $e,
+                'exceptionClass' => $e::class,
             ]);
         } finally {
             self::$handlingMove = false;
@@ -175,7 +176,7 @@ final class EventListener implements IEventListener {
             $this->logger->debug('Unable to derive the user-relative external trash location', [
                 'app' => 'external_trashbin',
                 'userId' => $userId,
-                'exception' => $e,
+                'exceptionClass' => $e::class,
             ]);
         }
 

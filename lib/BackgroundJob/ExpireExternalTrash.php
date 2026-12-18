@@ -41,8 +41,9 @@ final class ExpireExternalTrash extends TimedJob {
                 $this->logger->warning('Unable to expire external trash item', [
                     'app' => 'external_trashbin',
                     'recordId' => $record->getId(),
-                    'mountPoint' => $record->getMountPoint(),
-                    'exception' => $e,
+                    'operation' => 'expiry',
+                    'mountId' => hash('sha256', $record->getMountPoint()),
+                    'exceptionClass' => $e::class,
                 ]);
             }
         }

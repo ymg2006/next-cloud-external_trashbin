@@ -9,6 +9,9 @@ declare(strict_types=1);
 
 namespace OCA\External_Trashbin;
 
+use OC\Files\Storage\Local;
+use OCA\External_Trashbin\Wrapper\ExternalRecycleWrapper;
+use OCP\Files\NotPermittedException;
 use OCP\Files\Storage\IStorage;
 use Psr\Log\LoggerInterface;
 
@@ -34,8 +37,13 @@ final class RecycleManager {
      */
     public function moveToRecycle(string $sourcePath, int $deletedAt): ?array {
         $sourcePath = ltrim($sourcePath, '/');
+        self::validateOriginal($sourcePath);
+        if (!$this->storage->isDeletable($sourcePath)) {
+            throw new NotPermittedException();
+        }
         [$destination, $deletedAt] = $this->findAvailableDestination($sourcePath, $deletedAt);
 
+        $this->checkLocalPath($destination);
         if (!$this->ensureDirForPath($destination)) {
             $this->logger->error('Failed to create external recycle directory', [
                 'app' => 'external_trashbin',
@@ -53,24 +61,27 @@ final class RecycleManager {
                 'app' => 'external_trashbin',
                 'source' => $sourcePath,
                 'destination' => $destination,
-                'exception' => $e,
+                'exceptionClass' => $e::class,
             ]);
         }
 
         // File-only fallback. Directory copies are intentionally not attempted recursively.
         try {
             if (!$this->storage->is_dir($sourcePath) && $this->storage->copy($sourcePath, $destination)) {
-                if ($this->storage->unlink($sourcePath)) {
+                $direct = ExternalRecycleWrapper::withoutTrash($this->storage);
+                if ($direct->unlink($sourcePath)) {
                     return ['path' => $destination, 'deletedAt' => $deletedAt];
                 }
-                $this->storage->unlink($destination);
+                if ($this->storage->file_exists($sourcePath)) {
+                    $direct->unlink($destination);
+                }
             }
         } catch (\Throwable $e) {
             $this->logger->error('External recycle copy/delete fallback failed', [
                 'app' => 'external_trashbin',
                 'source' => $sourcePath,
                 'destination' => $destination,
-                'exception' => $e,
+                'exceptionClass' => $e::class,
             ]);
         }
 
@@ -89,7 +100,7 @@ final class RecycleManager {
                 'app' => 'external_trashbin',
                 'recyclePath' => $recyclePath,
                 'originalPath' => $originalPath,
-                'exception' => $e,
+                'exceptionClass' => $e::class,
             ]);
             return false;
         }
@@ -98,6 +109,85 @@ final class RecycleManager {
     public function isInRecycle(string $path): bool {
         $path = ltrim($path, '/');
         return $path === self::RECYCLE_ROOT || str_starts_with($path, self::RECYCLE_ROOT . '/');
+    }
+
+    public static function validateOriginal(string $path): void {
+        if (strcasecmp(explode('/', $path, 2)[0], self::RECYCLE_ROOT) === 0
+            || str_contains($path, '\\') || preg_match('/[\x00-\x1f\x7f]/', $path)) {
+            throw new \InvalidArgumentException('Invalid external trash path');
+        }
+        foreach (explode('/', $path) as $component) {
+            if (rtrim($component, '. ') === '') {
+                throw new \InvalidArgumentException('Invalid external trash component');
+            }
+        }
+    }
+
+    /** Refuse links to other locations even within the same Local mount. */
+    public function checkLocalPath(string $path): void {
+        if (!$this->storage->instanceOfStorage(Local::class)) {
+            return;
+        }
+        $prefix = '';
+        foreach (explode('/', $path) as $part) {
+            $prefix = $prefix === '' ? $part : $prefix . '/' . $part;
+            if (is_link($this->storage->getSourcePath($prefix))) {
+                throw new NotPermittedException();
+            }
+        }
+    }
+
+    /** Called with an exclusive lock on a validated record path. */
+    public function purge(string $path): void {
+        if (!preg_match('~^\.recycle/[1-9][0-9]*/(.+)\z~s', $path, $parts)) {
+            throw new \InvalidArgumentException('Invalid purge path');
+        }
+        self::validateOriginal($parts[1]);
+        if (!$this->storage->test()) {
+            throw new \RuntimeException('External storage unavailable');
+        }
+        $this->checkLocalPath($path);
+        if (!$this->storage->file_exists($path)) {
+            $this->confirmLocalAbsence($path);
+            return;
+        }
+        if (!$this->storage->isDeletable($path)) {
+            throw new NotPermittedException();
+        }
+        $direct = ExternalRecycleWrapper::withoutTrash($this->storage);
+        $removed = match ($this->storage->filetype($path)) {
+            'file' => $direct->unlink($path),
+            'dir' => $direct->rmdir($path),
+            default => false,
+        };
+        if (!$removed || $this->storage->file_exists($path)
+            || ($this->storage->instanceOfStorage(Local::class) && file_exists($this->storage->getSourcePath($path)))) {
+            throw new \RuntimeException('Deletion was not confirmed');
+        }
+    }
+
+    private function confirmLocalAbsence(string $path): void {
+        // SMB maps forbidden to false and can filter ACL-hidden names from
+        // listings. Neither observation proves remote absence.
+        $parent = dirname($path);
+        if (!$this->storage->instanceOfStorage(Local::class)
+            || file_exists($this->storage->getSourcePath($path))
+            || !$this->storage->is_dir($parent) || !$this->storage->isReadable($parent)) {
+            throw new \RuntimeException('Cannot confirm physical absence');
+        }
+        $directory = $this->storage->opendir($parent);
+        if (!is_resource($directory)) {
+            throw new \RuntimeException('Cannot list recycle parent');
+        }
+        try {
+            while (($name = readdir($directory)) !== false) {
+                if ($name === basename($path)) {
+                    throw new \RuntimeException('Recycle entry still present');
+                }
+            }
+        } finally {
+            closedir($directory);
+        }
     }
 
     public static function getRecyclePath(string $sourcePath, int $deletedAt): string {

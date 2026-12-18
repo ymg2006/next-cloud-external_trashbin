@@ -1,4 +1,4 @@
-# External Trashbin 2.4.0
+# External Trashbin 2.4.1
 
 External Trashbin keeps deleted external-storage payloads on the same external
 resource while integrating them with Nextcloud's normal **Deleted files** view.
@@ -52,73 +52,46 @@ name, Unix user, or installation path.
 
 Intentional protocol/application constants are documented in [AUDIT.md](AUDIT.md).
 
-Version 2.4.0 also restricts its storage wrapper to external mounts only. It no
-longer changes file operations on primary/internal storage.
+## Permanent deletion in 2.4.1
 
-## Upgrade from 2.3.x
+Manual deletion, **Empty deleted files** and maximum-age expiry use the same
+backend operation. The app resolves the exact external mount for the record
+owner, checks the storage ID and the complete recycle path, and verifies delete
+permission. It acquires shared ancestor locks and takes the payload lock
+exclusively from the start. Only acquisition is retried, after 50 and 100 ms.
+Each attempt releases its own successful acquisitions in reverse order.
 
-No database migration is required. Existing rows and physical recycle paths are
-compatible with 2.4.0.
+The app calls `unlink` for files or recursive `rmdir` for directories, bypassing
+only the core trash wrapper. A false return, exception or surviving payload
+keeps the record. After confirmed removal, Nextcloud's updater removes cached
+descendants and propagates parent changes before the metadata row is deleted.
+Empty timestamp directories are left intact because other records may share them.
 
-Back up the Nextcloud database and the external storage before upgrading.
+A missing node or a negative SMB lookup is ambiguous. For a missing Local file,
+the app also checks the physical path and lists its readable immediate parent.
+If absence cannot be verified, the record stays available for recovery.
+A record may disappear from the listing while its mount or node cannot be resolved.
+The retention job retries eligible records. See [the investigation](AUDIT.md).
 
-### LinuxServer.io Docker
+## Upgrade and verification
 
-The LinuxServer.io image normally provides an `occ` wrapper that executes as
-`abc`:
+Follow the [LinuxServer.io and 1Panel upgrade instructions](UPGRADE.md).
+Version 2.4.1 requires no schema migration or relocation of existing payloads.
 
-```bash
-docker exec nextcloud occ app:disable external_trashbin || true
-docker cp external_trashbin-2.4.0-nc34.zip nextcloud:/tmp/
-docker exec nextcloud sh -c '
-rm -rf /config/www/nextcloud/apps/external_trashbin &&
-unzip -q /tmp/external_trashbin-2.4.0-nc34.zip -d /config/www/nextcloud/apps &&
-chown -R abc:abc /config/www/nextcloud/apps/external_trashbin
-'
-docker exec nextcloud occ app:enable external_trashbin
-docker exec nextcloud occ maintenance:repair
-docker restart nextcloud
+Run the standalone suite with PHP. The integration scripts require PowerShell 7
+and Podman with Docker Compose. Each run provisions a fresh loopback-only project
+with MariaDB, Redis and an isolated Local mount. The scripts use the current
+checkout and remove their project and volumes by default.
+
+```sh
+php tests/run.php
+pwsh -File tests/integration/run.ps1 -Tag 35.0.4-apache
+pwsh -File tests/integration/run.ps1 -Tag 34-apache
 ```
 
-Explicit fallback when the image does not provide the wrapper:
+## Staging acceptance test
 
-```bash
-docker exec -u abc nextcloud php /app/www/public/occ app:enable external_trashbin
-```
-
-### Official Nextcloud Docker image
-
-```bash
-docker exec -u www-data NEXTCLOUD_CONTAINER php /var/www/html/occ app:disable external_trashbin || true
-docker cp external_trashbin-2.4.0-nc34.zip NEXTCLOUD_CONTAINER:/tmp/
-docker exec NEXTCLOUD_CONTAINER sh -c '
-rm -rf /var/www/html/custom_apps/external_trashbin &&
-unzip -q /tmp/external_trashbin-2.4.0-nc34.zip -d /var/www/html/custom_apps &&
-chown -R www-data:www-data /var/www/html/custom_apps/external_trashbin
-'
-docker exec -u www-data NEXTCLOUD_CONTAINER php /var/www/html/occ app:enable external_trashbin
-docker exec -u www-data NEXTCLOUD_CONTAINER php /var/www/html/occ maintenance:repair
-```
-
-Adjust the writable app path when `apps_paths` uses a different location.
-
-## Verification
-
-```bash
-docker exec nextcloud occ app:list | grep -A3 external_trashbin
-docker exec nextcloud occ migrations:status external_trashbin
-docker exec nextcloud occ app:getpath external_trashbin
-```
-
-Expected version:
-
-```text
-external_trashbin: 2.4.0
-```
-
-## Production acceptance test
-
-Use disposable files and folders:
+Use disposable files and folders in an isolated installation.
 
 1. Delete a file from each external mount type you use.
 2. Confirm its payload exists below `.recycle/<timestamp>/...` on the same
@@ -144,7 +117,7 @@ Use disposable files and folders:
   record exists.
 - File versions associated with an external file are not moved into this custom
   recycle area.
-- The package still depends on private Nextcloud 34 internals and should be
+- The package still depends on private Nextcloud 34 and 35 internals and should be
   integration-tested after every Nextcloud maintenance update.
 
 ## Recovery

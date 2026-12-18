@@ -13,16 +13,22 @@ use OCA\External_Trashbin\Db\TrashRecord;
 use OCA\External_Trashbin\Db\TrashRecordMapper;
 use OCA\External_Trashbin\RecycleManager;
 use OCA\External_Trashbin\Storage\ExternalMount;
+use OCA\External_Trashbin\Storage\RecycleLocks;
 use OCA\Files_Trashbin\Trash\ITrashBackend;
 use OCA\Files_Trashbin\Trash\ITrashItem;
 use OCP\AppFramework\Db\DoesNotExistException;
 use OCP\Files\GenericFileException;
 use OCP\Files\IRootFolder;
+use OCP\Files\Mount\IMountManager;
 use OCP\Files\Node;
-use OCP\Files\NotFoundException;
+use OCP\Files\NotPermittedException;
+use OCP\Files\Storage\ILockingStorage;
 use OCP\Files\Storage\IStorage;
 use OCP\IUser;
 use OCP\IUserManager;
+use OCP\IUserSession;
+use OCP\Lock\ILockingProvider;
+use OCP\Lock\LockedException;
 use Psr\Log\LoggerInterface;
 
 final class ExternalTrashBackend implements ITrashBackend {
@@ -31,6 +37,9 @@ final class ExternalTrashBackend implements ITrashBackend {
         private IRootFolder $rootFolder,
         private IUserManager $userManager,
         private LoggerInterface $logger,
+        private IMountManager $mountManager,
+        private ILockingProvider $lockingProvider,
+        private IUserSession $userSession,
     ) {
     }
 
@@ -45,8 +54,8 @@ final class ExternalTrashBackend implements ITrashBackend {
                 $this->logger->debug('External trash item is currently unavailable', [
                     'app' => 'external_trashbin',
                     'recordId' => $record->getId(),
-                    'mountPoint' => $record->getMountPoint(),
-                    'exception' => $e,
+                    'mountId' => hash('sha256', $record->getMountPoint()),
+                    'exceptionClass' => $e::class,
                 ]);
             }
         }
@@ -63,8 +72,8 @@ final class ExternalTrashBackend implements ITrashBackend {
         } catch (\Throwable $e) {
             $this->logger->debug('Requested external trash item is unavailable', [
                 'app' => 'external_trashbin',
-                'trashName' => $name,
-                'exception' => $e,
+                'recordId' => isset($record) ? $record->getId() : null,
+                'exceptionClass' => $e::class,
             ]);
             return null;
         }
@@ -76,68 +85,93 @@ final class ExternalTrashBackend implements ITrashBackend {
     }
 
     public function restoreItem(ITrashItem $item): void {
-        $externalItem = $this->requireExternalItem($item);
-        $record = $externalItem->getRecord();
-
-        try {
-            $source = $this->getSourceNode($record);
-            $storage = $source->getStorage();
-            $target = $this->getRestoreTarget($storage, $record);
-
-            // Source and destination are on the same external storage. Using
-            // Node::move() invokes Nextcloud's generic cache-move pipeline,
-            // which can fail for external-trash entries whose metadata is null.
-            // Rename the external-storage object directly and rebuild the affected cache
-            // entries afterwards instead.
-            $recycleManager = new RecycleManager($storage, $this->logger);
-            if (!$recycleManager->restore($record->getRecyclePath(), $target)) {
-                throw new GenericFileException('The external storage refused the restore rename');
-            }
-
-            $this->refreshCacheAfterRestore(
-                $storage,
-                $record->getRecyclePath(),
-                $target,
-                $record,
-            );
-        } catch (\Throwable $e) {
-            $this->logger->error('Unable to restore external trash item', [
-                'app' => 'external_trashbin',
-                'recordId' => $record->getId(),
-                'mountPoint' => $record->getMountPoint(),
-                'recyclePath' => $record->getRecyclePath(),
-                'originalPath' => $record->getOriginalPath(),
-                'exception' => $e,
-            ]);
-
-            throw new GenericFileException('Unable to restore the external trash item: ' . $e->getMessage());
-        }
-
-        $this->mapper->delete($record);
+        $this->mutate($this->requireExternalItem($item)->getRecord(), true);
     }
 
     public function removeItem(ITrashItem $item): void {
-        $externalItem = $this->requireExternalItem($item);
-        $this->removeRecord($externalItem->getRecord());
+        $this->removeRecord($this->requireExternalItem($item)->getRecord());
     }
 
-    /**
-     * Used by manual permanent deletion and retention expiry.
-     * The metadata row is deleted only after the network copy is gone.
-     */
+    /** Single purge path for DAV, bulk removal and expiry. */
     public function removeRecord(TrashRecord $record): void {
-        try {
-            $source = $this->getSourceNode($record);
-            $source->delete();
-        } catch (NotFoundException) {
-            // The external file was already removed outside Nextcloud; clean stale metadata.
-        } catch (\Throwable $e) {
-            throw new GenericFileException(
-                'The external resource is unavailable or refused permanent deletion: ' . $e->getMessage()
-            );
-        }
+        $this->mutate($record, false);
+    }
 
-        $this->mapper->delete($record);
+    private function mutate(TrashRecord $record, bool $restore): void {
+        $retries = 0;
+        $stage = 'mount';
+        try {
+            $storage = $this->resolveStorage($record);
+            $path = $record->getRecyclePath();
+            $stage = 'lock';
+            (new RecycleLocks($this->lockingProvider))->run($storage, $path, function () use (
+                $storage, $path, $record, $restore, &$stage
+            ): void {
+                $stage = 'metadata';
+                // A waiting request must never delete a replacement at a reused path.
+                try {
+                    $current = $this->mapper->findForUserByTrashName($record->getUserId(), $record->getTrashName());
+                } catch (DoesNotExistException $e) {
+                    if ($restore) {
+                        throw $e;
+                    }
+                    return;
+                }
+                if ($current->getId() !== $record->getId()
+                    || $current->getRecyclePath() !== $path
+                    || $current->getStorageId() !== $record->getStorageId()
+                    || $current->getMountPoint() !== $record->getMountPoint()) {
+                    throw new \RuntimeException('Trash record changed');
+                }
+                $manager = new RecycleManager($storage, $this->logger);
+                $stage = 'storage';
+                if ($restore) {
+                    $manager->checkLocalPath($path);
+                    $target = $this->getRestoreTarget($storage, $record);
+                    $manager->checkLocalPath($target);
+                    if (!$storage->isDeletable($path) || !$manager->restore($path, $target)) {
+                        throw new NotPermittedException();
+                    }
+                    $this->refreshCacheAfterRestore($storage, $path, $target, $record);
+                } else {
+                    $manager->purge($path);
+                    $stage = 'cache';
+                    $storage->getUpdater()->remove($path);
+                    if ($storage->getCache()->inCache($path)) {
+                        $storage->getCache()->remove($path);
+                        $storage->getUpdater()->propagate($path, time());
+                    }
+                }
+                $stage = 'metadata';
+                $this->mapper->delete($current);
+                $stage = 'unlock';
+            }, $retries);
+        } catch (\Throwable $e) {
+            $category = match (true) {
+                $e instanceof LockedException => 'locked',
+                $e instanceof \OCP\Files\StorageNotAvailableException => 'unavailable',
+                $e instanceof \OCP\Files\ForbiddenException,
+                $e instanceof NotPermittedException => 'permission',
+                $e instanceof \InvalidArgumentException => 'invalid_path',
+                default => $stage,
+            };
+            $this->logger->warning('External trash operation failed', [
+                'app' => 'external_trashbin',
+                'operation' => $restore ? 'restore' : 'purge',
+                'recordId' => $record->getId(),
+                'mountId' => hash('sha256', $record->getMountPoint()),
+                'category' => $category,
+                'retryCount' => $retries,
+                'exceptionClass' => $e::class,
+            ]);
+            throw new GenericFileException(match ($category) {
+                'locked' => 'External trash item is locked. Retry after the other operation finishes.',
+                'permission' => 'Access to this external trash item was denied.',
+                'unavailable', 'mount' => 'The external mount is unavailable or has changed.',
+                'cache', 'metadata' => 'Could not synchronize external trash metadata. Refresh and retry.',
+                default => 'External trash operation failed. Check storage availability and permissions.',
+            });
+        }
     }
 
     public function moveToTrash(IStorage $storage, string $internalPath): bool {
@@ -200,27 +234,54 @@ final class ExternalTrashBackend implements ITrashBackend {
         throw new DoesNotExistException('External trash item not found');
     }
 
+    private function resolveStorage(TrashRecord $record): IStorage {
+        $uid = $record->getUserId();
+        $actor = $this->userSession->getUser();
+        if ($actor !== null && $actor->getUID() !== $uid) {
+            throw new NotPermittedException();
+        }
+        $original = $record->getOriginalPath();
+        RecycleManager::validateOriginal($original);
+        $path = $record->getRecyclePath();
+        if ($record->getDeletedAt() <= 0
+            || $path !== RecycleManager::getRecyclePath($original, $record->getDeletedAt())) {
+            throw new \InvalidArgumentException('Invalid recycle location');
+        }
+        $root = rtrim($this->rootFolder->getUserFolder($uid)->getPath(), '/') . '/';
+        $base = rtrim($record->getMountPoint(), '/');
+        if (!str_starts_with($base, $root)) {
+            throw new NotPermittedException();
+        }
+        RecycleManager::validateOriginal(substr($base, strlen($root)));
+        $fullPath = $base . '/' . $path;
+        $mount = $this->mountManager->find($fullPath);
+        if (!$mount || !ExternalMount::isSupported($mount->getMountType())
+            || rtrim($mount->getMountPoint(), '/') !== $base
+            || $mount->getInternalPath($fullPath) !== $path
+            || $this->mountManager->findIn($fullPath) !== []) {
+            throw new \RuntimeException('External mount changed');
+        }
+        $storage = $mount->getStorage();
+        if (!$storage instanceof ILockingStorage || $record->getStorageId() === ''
+            || $record->getStorageId() !== (string)$storage->getId()) {
+            throw new \RuntimeException('External storage changed or unavailable');
+        }
+        return $storage;
+    }
+
     private function getSourceNode(TrashRecord $record): Node {
-        // Initializes the user's external mounts before resolving the absolute mount path.
-        $this->rootFolder->getUserFolder($record->getUserId());
-        $fullPath = rtrim($record->getMountPoint(), '/') . '/' . ltrim($record->getRecyclePath(), '/');
-        $node = $this->rootFolder->get($fullPath);
-
-        if (!ExternalMount::isSupported($node->getMountPoint()->getMountType())) {
-            throw new GenericFileException('Stored mount point is no longer an external mount');
+        $storage = $this->resolveStorage($record);
+        $path = $record->getRecyclePath();
+        (new RecycleManager($storage, $this->logger))->checkLocalPath($path);
+        $node = $this->rootFolder->get(rtrim($record->getMountPoint(), '/') . '/' . $path);
+        if ($node->getStorage()->getId() !== $storage->getId() || $node->getInternalPath() !== $path) {
+            throw new NotPermittedException();
         }
-
-        $storage = $node->getStorage();
-        $currentStorageId = method_exists($storage, 'getId') ? (string)$storage->getId() : get_class($storage);
-        if ($record->getStorageId() !== $currentStorageId) {
-            throw new GenericFileException('The external mount now points to a different storage');
-        }
-
         return $node;
     }
 
     private function requireExternalItem(ITrashItem $item): ExternalTrashItem {
-        if (!$item instanceof ExternalTrashItem) {
+        if (!$item instanceof ExternalTrashItem || $item->getUser()->getUID() !== $item->getRecord()->getUserId()) {
             throw new \LogicException('A foreign trash item was passed to the external trash backend');
         }
         return $item;
@@ -281,7 +342,8 @@ final class ExternalTrashBackend implements ITrashBackend {
                 $targetPath,
                 \OC\Files\Cache\Scanner::SCAN_RECURSIVE,
             );
-            $storage->getUpdater()->propagate($targetPath);
+            $storage->getUpdater()->propagate($recyclePath, time());
+            $storage->getUpdater()->propagate($targetPath, time());
         } catch (\Throwable $e) {
             // The network rename has already succeeded. A cache refresh failure
             // must not turn a successful restore into a DAV 404. External
@@ -291,7 +353,7 @@ final class ExternalTrashBackend implements ITrashBackend {
                 'recordId' => $record->getId(),
                 'recyclePath' => $recyclePath,
                 'targetPath' => $targetPath,
-                'exception' => $e,
+                'exceptionClass' => $e::class,
             ]);
         }
     }

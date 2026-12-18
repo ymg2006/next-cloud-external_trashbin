@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.4.1
+
+- Purge external files and non-empty directories through validated storage operations. Keep core trash handling for internal storage.
+- Take an exclusive payload lock without a shared upgrade. Retry contention twice and release only locks acquired by the current attempt.
+- Verify owner, mount, storage identity, paths and permissions. Preserve records on ambiguous absence and failed deletion.
+- Remove cached descendants and propagate parent changes after deletion. Serialize purge and restore on the same payload.
+- Fix the initial folder delete returning 403 after a successful move and the missing timestamp in restore cache propagation.
+- Add structured failure logs, standalone regression tests, disposable Nextcloud 34/35 integration tests and a LinuxServer.io upgrade script.
+- Keep the existing database schema, recycle layout and original filenames.
+
 ## 2.4.0
 
 - Completed deployment-specific hardcoding audit.
